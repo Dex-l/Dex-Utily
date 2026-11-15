@@ -18,7 +18,7 @@ import zipfile
 from pathlib import Path
 
 APP_NAME = "Dex's Utilities"
-APP_VERSION = 6
+APP_VERSION = 7
 IS_WIN = os.name == "nt"
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if IS_WIN else 0
 FFMPEG_URLS = [
@@ -219,7 +219,38 @@ def duracao_video(ffmpeg, arquivo):
     return int(h) * 3600 + int(mi) * 60 + float(s)
 
 
-def preparar_status(arquivo, tela_cheia, duracao, tamanho_mb, log):
+def dimensoes_video(ffmpeg, arquivo):
+    """Largura x altura como o vídeo aparece de verdade (considera a rotação do celular)."""
+    p = subprocess.run([ffmpeg, "-i", str(arquivo)], capture_output=True,
+                       stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
+    txt = p.stderr.decode("utf-8", "replace")
+    linha = next((l for l in txt.splitlines() if "Video:" in l), "")
+    m = re.search(r"[ ,](\d{2,5})x(\d{2,5})", linha)
+    if not m:
+        raise RuntimeError("Não consegui ler o tamanho do vídeo.")
+    w, h = int(m.group(1)), int(m.group(2))
+    rot = re.search(r"rotation of (-?[\d.]+)", txt) or re.search(r"rotate\s*:\s*(-?\d+)", txt)
+    if rot and abs(round(float(rot.group(1)))) % 180 == 90:
+        w, h = h, w
+    return w, h
+
+
+def filtro_tela_cheia(w, h, zoom):
+    """Fundo desfocado 720x1280 + vídeo por cima.
+    zoom 0 = vídeo inteiro na largura da tela; zoom 100 = vídeo preenche a altura toda
+    (corta as laterais). Valores no meio dão um vídeo maior cortando só um pouco."""
+    a = w / h
+    k_max = max(1.0, (1280 * a) / 720)  # quanto crescer a largura para preencher a altura
+    fw = int(round(720 * (1 + (k_max - 1) * zoom / 100.0) / 2)) * 2
+    fh = int(round(fw / a / 2)) * 2
+    ch = min(fh, 1280)
+    return ("split=2[bg][fg];"
+            "[bg]scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,boxblur=30:5[b];"
+            f"[fg]scale={fw}:{fh},crop=720:{ch}[f];"
+            "[b][f]overlay=(W-w)/2:(H-h)/2,setsar=1")
+
+
+def preparar_status(arquivo, tela_cheia, duracao, tamanho_mb, log, zoom=0):
     ffmpeg = ensure_ffmpeg(log)
     arquivo = Path(arquivo)
     pasta = arquivo.with_name(arquivo.stem + "_status")
@@ -230,10 +261,9 @@ def preparar_status(arquivo, tela_cheia, duracao, tamanho_mb, log):
     video_kbps = max(total_kbps - 128, 500)
 
     if tela_cheia:
-        vf = ("split=2[bg][fg];"
-              "[bg]scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,boxblur=30:5[b];"
-              "[fg]scale=720:1280:force_original_aspect_ratio=decrease:force_divisible_by=2[f];"
-              "[b][f]overlay=(W-w)/2:(H-h)/2,setsar=1")
+        w, h = dimensoes_video(ffmpeg, arquivo)
+        vf = filtro_tela_cheia(w, h, zoom)
+        log(f"Vídeo {w}x{h}, zoom {zoom}%")
     else:
         vf = "scale=1280:1280:force_original_aspect_ratio=decrease:force_divisible_by=2"
 
@@ -698,6 +728,16 @@ def run_gui():
     s_full = tk.BooleanVar(value=True)
     ttk.Checkbutton(t3, text="Preencher a tela inteira (9:16) com fundo desfocado, sem esticar",
                     variable=s_full).pack(anchor="w", pady=(0, 10))
+    zrow = ttk.Frame(t3)
+    zrow.pack(fill="x", pady=(0, 10))
+    ttk.Label(zrow, text="Tamanho do vídeo na tela:", style="Muted.TLabel").pack(side="left")
+    s_zoom = tk.IntVar(value=60)
+    z_txt = tk.StringVar(value="60%")
+    ttk.Scale(zrow, from_=0, to=100, variable=s_zoom, length=220,
+              command=lambda v: z_txt.set(f"{int(float(v))}%")).pack(side="left", padx=10)
+    ttk.Label(zrow, textvariable=z_txt, width=5).pack(side="left")
+    ttk.Label(zrow, text="0% = vídeo inteiro (menor)  |  100% = enche a tela (corta as laterais)",
+              style="Muted.TLabel").pack(side="left", padx=8)
     o3 = ttk.Frame(t3)
     o3.pack(fill="x", pady=(0, 14))
     ttk.Label(o3, text="Duração máx. por parte (s):", style="Muted.TLabel").pack(side="left")
@@ -715,7 +755,7 @@ def run_gui():
             dur, mb = int(s_dur.get()), float(s_mb.get().replace(",", "."))
         except ValueError:
             return messagebox.showwarning(APP_NAME, "Duração e tamanho precisam ser números.")
-        worker(preparar_status, f, s_full.get(), dur, mb, log)
+        worker(preparar_status, f, s_full.get(), dur, mb, log, int(s_zoom.get()))
 
     b3 = ttk.Button(t3, text="Preparar vídeo", style="Accent.TButton", command=go3)
     b3.pack(anchor="w")
