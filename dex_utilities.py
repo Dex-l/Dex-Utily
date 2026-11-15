@@ -18,7 +18,7 @@ import zipfile
 from pathlib import Path
 
 APP_NAME = "Dex's Utilities"
-APP_VERSION = 5
+APP_VERSION = 6
 IS_WIN = os.name == "nt"
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if IS_WIN else 0
 FFMPEG_URLS = [
@@ -124,7 +124,7 @@ def ensure_ffmpeg(log):
 # --------------------------------------------------------------------------- #
 #  1) Baixar vídeos (yt-dlp)
 # --------------------------------------------------------------------------- #
-def baixar_video(link, pasta, so_audio, cookies, log, progress):
+def baixar_video(link, pasta, so_audio, cookies, cookiefile, log, progress):
     import yt_dlp
 
     ffmpeg = ensure_ffmpeg(log)
@@ -135,7 +135,11 @@ def baixar_video(link, pasta, so_audio, cookies, log, progress):
                 pass
         def info(self, m): log(m)
         def warning(self, m): log("Aviso: " + m)
-        def error(self, m): log("Erro: " + m)
+        def error(self, m):
+            log("Erro: " + m)
+            if "cookies" in m.lower() or "login" in m.lower():
+                log("Dica: este site pede login. Use um arquivo cookies.txt (campo abaixo) "
+                    "ou escolha o firefox em 'Login do navegador'.")
 
     def hook(d):
         if d["status"] == "downloading":
@@ -163,7 +167,9 @@ def baixar_video(link, pasta, so_audio, cookies, log, progress):
     else:
         opts["format"] = "bv*+ba/b"
         opts["merge_output_format"] = "mp4"
-    if cookies and cookies != "nenhum":
+    if cookiefile:
+        opts["cookiefile"] = cookiefile
+    elif cookies and cookies != "nenhum":
         opts["cookiesfrombrowser"] = (cookies,)
 
     with yt_dlp.YoutubeDL(opts) as ydl:
@@ -633,11 +639,26 @@ def run_gui():
     ttk.Combobox(opt, textvariable=v_cookie, state="readonly", width=10,
                  values=["nenhum", "chrome", "firefox", "edge", "brave", "opera"]).pack(side="left")
 
+    ck = ttk.Frame(t1)
+    ck.pack(fill="x", pady=(0, 14))
+    ttk.Label(ck, text="Arquivo cookies.txt (opcional, para Instagram e outros sites que pedem login)",
+              style="Muted.TLabel").pack(anchor="w")
+    v_cookiefile = tk.StringVar()
+    ckrow = ttk.Frame(ck)
+    ckrow.pack(fill="x", pady=(4, 0))
+    ttk.Entry(ckrow, textvariable=v_cookiefile).pack(side="left", fill="x", expand=True)
+    ttk.Button(ckrow, text="Escolher...", command=lambda: v_cookiefile.set(
+        filedialog.askopenfilename(filetypes=[("cookies.txt", "*.txt"), ("Todos", "*.*")])
+        or v_cookiefile.get())).pack(side="left", padx=(8, 0))
+
     def go1():
         link = v_link.get().strip()
         if not link:
             return messagebox.showwarning(APP_NAME, "Cole o link do vídeo.")
-        worker(baixar_video, link, v_dir1.get(), v_audio.get(), v_cookie.get(), log, progress)
+        cf = v_cookiefile.get().strip()
+        if cf and not Path(cf).exists():
+            return messagebox.showwarning(APP_NAME, "O arquivo cookies.txt não foi encontrado.")
+        worker(baixar_video, link, v_dir1.get(), v_audio.get(), v_cookie.get(), cf, log, progress)
 
     b1 = ttk.Button(t1, text="Baixar", style="Accent.TButton", command=go1)
     b1.pack(anchor="w")
