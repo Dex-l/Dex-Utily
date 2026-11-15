@@ -18,7 +18,7 @@ import zipfile
 from pathlib import Path
 
 APP_NAME = "Dex's Utilities"
-APP_VERSION = 7
+APP_VERSION = 8
 IS_WIN = os.name == "nt"
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if IS_WIN else 0
 FFMPEG_URLS = [
@@ -235,22 +235,39 @@ def dimensoes_video(ffmpeg, arquivo):
     return w, h
 
 
-def filtro_tela_cheia(w, h, zoom):
+def filtro_tela_cheia(w, h, zoom, pos=50):
     """Fundo desfocado 720x1280 + vídeo por cima.
     zoom 0 = vídeo inteiro na largura da tela; zoom 100 = vídeo preenche a altura toda
-    (corta as laterais). Valores no meio dão um vídeo maior cortando só um pouco."""
+    (corta as laterais). Valores no meio dão um vídeo maior cortando só um pouco.
+    pos = qual parte fica visível ao cortar: 0 = lado esquerdo, 50 = centro, 100 = lado direito."""
     a = w / h
     k_max = max(1.0, (1280 * a) / 720)  # quanto crescer a largura para preencher a altura
     fw = int(round(720 * (1 + (k_max - 1) * zoom / 100.0) / 2)) * 2
     fh = int(round(fw / a / 2)) * 2
     ch = min(fh, 1280)
+    x = int(round((fw - 720) * max(0, min(pos, 100)) / 100.0))
+    y = (fh - ch) // 2
     return ("split=2[bg][fg];"
             "[bg]scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,boxblur=30:5[b];"
-            f"[fg]scale={fw}:{fh},crop=720:{ch}[f];"
+            f"[fg]scale={fw}:{fh},crop=720:{ch}:{x}:{y}[f];"
             "[b][f]overlay=(W-w)/2:(H-h)/2,setsar=1")
 
 
-def preparar_status(arquivo, tela_cheia, duracao, tamanho_mb, log, zoom=0):
+def previsualizar_status(arquivo, zoom, pos, log):
+    """Gera uma imagem de como o status vai ficar, sem processar o vídeo todo."""
+    ffmpeg = ensure_ffmpeg(log)
+    w, h = dimensoes_video(ffmpeg, arquivo)
+    APP_DATA.mkdir(parents=True, exist_ok=True)
+    destino = APP_DATA / "preview.png"
+    t = min(2.0, duracao_video(ffmpeg, arquivo) / 2)
+    code = run_cmd([ffmpeg, "-y", "-v", "error", "-ss", f"{t:.2f}", "-i", str(arquivo),
+                    "-vf", filtro_tela_cheia(w, h, zoom, pos), "-frames:v", "1", str(destino)], log)
+    if code != 0 or not destino.exists():
+        raise RuntimeError("Não consegui gerar a pré-visualização.")
+    return destino
+
+
+def preparar_status(arquivo, tela_cheia, duracao, tamanho_mb, log, zoom=0, pos=50):
     ffmpeg = ensure_ffmpeg(log)
     arquivo = Path(arquivo)
     pasta = arquivo.with_name(arquivo.stem + "_status")
@@ -262,8 +279,8 @@ def preparar_status(arquivo, tela_cheia, duracao, tamanho_mb, log, zoom=0):
 
     if tela_cheia:
         w, h = dimensoes_video(ffmpeg, arquivo)
-        vf = filtro_tela_cheia(w, h, zoom)
-        log(f"Vídeo {w}x{h}, zoom {zoom}%")
+        vf = filtro_tela_cheia(w, h, zoom, pos)
+        log(f"Vídeo {w}x{h}, zoom {zoom}%, posição {pos}%")
     else:
         vf = "scale=1280:1280:force_original_aspect_ratio=decrease:force_divisible_by=2"
 
@@ -731,13 +748,23 @@ def run_gui():
     zrow = ttk.Frame(t3)
     zrow.pack(fill="x", pady=(0, 10))
     ttk.Label(zrow, text="Tamanho do vídeo na tela:", style="Muted.TLabel").pack(side="left")
-    s_zoom = tk.IntVar(value=60)
-    z_txt = tk.StringVar(value="60%")
+    s_zoom = tk.IntVar(value=25)
+    z_txt = tk.StringVar(value="25%")
     ttk.Scale(zrow, from_=0, to=100, variable=s_zoom, length=220,
               command=lambda v: z_txt.set(f"{int(float(v))}%")).pack(side="left", padx=10)
     ttk.Label(zrow, textvariable=z_txt, width=5).pack(side="left")
     ttk.Label(zrow, text="0% = vídeo inteiro (menor)  |  100% = enche a tela (corta as laterais)",
               style="Muted.TLabel").pack(side="left", padx=8)
+    prow = ttk.Frame(t3)
+    prow.pack(fill="x", pady=(0, 10))
+    ttk.Label(prow, text="Parte que fica visível:", style="Muted.TLabel").pack(side="left")
+    s_pos = tk.IntVar(value=50)
+    p_txt = tk.StringVar(value="centro")
+    ttk.Scale(prow, from_=0, to=100, variable=s_pos, length=220,
+              command=lambda v: p_txt.set("esquerda" if float(v) < 33 else ("direita" if float(v) > 67 else "centro"))
+              ).pack(side="left", padx=10)
+    ttk.Label(prow, textvariable=p_txt, width=9).pack(side="left")
+    ttk.Label(prow, text="(só importa quando o tamanho passa de 0%)", style="Muted.TLabel").pack(side="left", padx=8)
     o3 = ttk.Frame(t3)
     o3.pack(fill="x", pady=(0, 14))
     ttk.Label(o3, text="Duração máx. por parte (s):", style="Muted.TLabel").pack(side="left")
@@ -755,10 +782,39 @@ def run_gui():
             dur, mb = int(s_dur.get()), float(s_mb.get().replace(",", "."))
         except ValueError:
             return messagebox.showwarning(APP_NAME, "Duração e tamanho precisam ser números.")
-        worker(preparar_status, f, s_full.get(), dur, mb, log, int(s_zoom.get()))
+        worker(preparar_status, f, s_full.get(), dur, mb, log, int(s_zoom.get()), int(s_pos.get()))
 
-    b3 = ttk.Button(t3, text="Preparar vídeo", style="Accent.TButton", command=go3)
-    b3.pack(anchor="w")
+    def mostrar_preview(path):
+        def _do():
+            win = tk.Toplevel(root)
+            win.title("Pré-visualização")
+            win.configure(bg=BG)
+            im = Image.open(path)
+            im.thumbnail((360, 640))
+            ph = ImageTk.PhotoImage(im)
+            lbl = tk.Label(win, image=ph, bg=BG)
+            lbl.image = ph
+            lbl.pack(padx=12, pady=(12, 6))
+            tk.Label(win, text="Assim o status vai aparecer.\nSe cortou algo importante, diminua o tamanho\nou mude a parte visível.",
+                     bg=BG, fg=MUTED, font=("Segoe UI", 9)).pack(pady=(0, 12))
+        root.after(0, _do)
+
+    def go_prev():
+        f = s_file.get().strip()
+        if not f or not Path(f).exists():
+            return messagebox.showwarning(APP_NAME, "Escolha um vídeo válido.")
+
+        def job():
+            mostrar_preview(previsualizar_status(f, int(s_zoom.get()), int(s_pos.get()), log))
+        worker(job)
+
+    brow = ttk.Frame(t3)
+    brow.pack(anchor="w")
+    b_prev = ttk.Button(brow, text="Pré-visualizar", command=go_prev)
+    b_prev.pack(side="left", padx=(0, 10))
+    buttons.append(b_prev)
+    b3 = ttk.Button(brow, text="Preparar vídeo", style="Accent.TButton", command=go3)
+    b3.pack(side="left")
     buttons.append(b3)
     ttk.Label(t3, text="As partes ficam numa pasta ao lado do vídeo original. Envie-as em ordem pelo celular.",
               style="Muted.TLabel", wraplength=640).pack(anchor="w", pady=(12, 0))
