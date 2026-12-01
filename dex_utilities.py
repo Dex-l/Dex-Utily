@@ -5,6 +5,7 @@ Dex's Utilities
   2) Baixar galerias / GIFs / imagens (gallery-dl, ex.: Kemono)
   3) Preparar vídeo para status do WhatsApp (ffmpeg)
   4) Identificar música, estilo Shazam (shazamio)
+  5) Foto de perfil / banner do Discord, com editor de zoom e recorte (Pillow)
 """
 import os
 import re
@@ -18,7 +19,7 @@ import zipfile
 from pathlib import Path
 
 APP_NAME = "Dex's Utilities"
-APP_VERSION = 8
+APP_VERSION = 9
 IS_WIN = os.name == "nt"
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if IS_WIN else 0
 FFMPEG_URLS = [
@@ -557,6 +558,198 @@ def identificar_musica(fonte, arquivo, segundos, versao_exata, log, progress, mo
 
 
 # --------------------------------------------------------------------------- #
+#  5) Foto de perfil / banner do Discord
+# --------------------------------------------------------------------------- #
+# O Discord passa a imagem pelo editor de recorte dele e, ao salvar, redimensiona e
+# recomprime o resultado. Aqui o recorte (zoom + posição) é feito antes, em alta
+# qualidade e a partir do arquivo original; a imagem chega no tamanho exato e o
+# Discord não tem mais o que mudar.
+DISCORD_TIPOS = {
+    # nome: (sufixo do arquivo, largura, altura, moldura redonda?)
+    "Foto de perfil (avatar)": ("avatar", 1024, 1024, True),
+    "Banner do perfil (5:2)": ("banner", 1200, 480, False),
+    "Banner do servidor (16:9)": ("banner_servidor", 1920, 1080, False),
+}
+DISCORD_LIMITE_MB = 8
+ZOOM_MAX = 5.0
+
+
+def _para_srgb(im):
+    """Converte para sRGB quando a imagem tem perfil de cor (evita cores lavadas)."""
+    icc = im.info.get("icc_profile")
+    saida = {"RGB": "RGB", "RGBA": "RGBA", "CMYK": "RGB"}.get(im.mode)
+    if not icc or not saida:
+        return im
+    try:
+        import io
+        from PIL import ImageCms
+        src = ImageCms.ImageCmsProfile(io.BytesIO(icc))
+        return ImageCms.profileToProfile(im, src, ImageCms.createProfile("sRGB"), outputMode=saida)
+    except Exception:  # noqa: BLE001
+        return im
+
+
+def abrir_imagem_discord(arquivo):
+    """Abre a imagem (todos os quadros, se for animada) já girada e em sRGB/RGBA."""
+    from PIL import Image, ImageOps, ImageSequence
+    im = Image.open(arquivo)
+    animada = getattr(im, "is_animated", False) and im.format in ("GIF", "WEBP", "PNG")
+    if animada:
+        quadros, duracoes = [], []
+        for fr in ImageSequence.Iterator(im):
+            duracoes.append(fr.info.get("duration", 100) or 100)
+            quadros.append(_para_srgb(fr.convert("RGBA")).convert("RGBA"))
+        return quadros, duracoes
+    im = ImageOps.exif_transpose(im)
+    return [_para_srgb(im).convert("RGBA")], None
+
+
+def _redim(im, size, box=None):
+    """Lanczos com alfa pré-multiplicado (sem borda escura em PNG transparente) e um
+    pouco de nitidez quando a redução é grande."""
+    from PIL import Image, ImageFilter
+    bw = (box[2] - box[0]) if box else im.width
+    out = im.convert("RGBa").resize(size, Image.LANCZOS, box=box, reducing_gap=3.0).convert("RGBA")
+    if size[0] / max(bw, 1e-6) < 0.5:
+        out = out.filter(ImageFilter.UnsharpMask(radius=0.6, percent=60, threshold=2))
+    return out
+
+
+def _fundo_desfocado(im, w, h):
+    from PIL import ImageFilter, ImageOps
+    return ImageOps.fit(im, (w, h), method=3).filter(ImageFilter.GaussianBlur(max(w, h) / 40))
+
+
+def compor_discord(im, w, h, zoom, dx, dy):
+    """Monta a imagem final w x h.
+    zoom 1 = a imagem cobre a moldura inteira (como o Discord abre); >1 aproxima;
+    <1 afasta e o que sobrar vira fundo desfocado.
+    dx, dy = deslocamento do centro da imagem, em frações da moldura (0 = centralizada)."""
+    from PIL import Image
+    cover = max(w / im.width, h / im.height)
+    s = cover * zoom                             # pixels de saída por pixel do original
+    iw, ih = im.width * s, im.height * s
+    left, top = (w - iw) / 2 + dx * w, (h - ih) / 2 + dy * h
+    # parte da moldura coberta pela imagem
+    x0, y0 = max(0.0, left), max(0.0, top)
+    x1, y1 = min(float(w), left + iw), min(float(h), top + ih)
+    cobre = x0 <= 0.5 and y0 <= 0.5 and x1 >= w - 0.5 and y1 >= h - 0.5
+    base = Image.new("RGBA", (w, h), (0, 0, 0, 0)) if cobre else _fundo_desfocado(im, w, h)
+    px0, py0, px1, py1 = round(x0), round(y0), round(x1), round(y1)
+    if px1 - px0 < 1 or py1 - py0 < 1:
+        return base
+    box = ((px0 - left) / s, (py0 - top) / s, (px1 - left) / s, (py1 - top) / s)
+    box = (max(0.0, box[0]), max(0.0, box[1]), min(im.width, box[2]), min(im.height, box[3]))
+    pedaco = _redim(im, (px1 - px0, py1 - py0), box)
+    base.alpha_composite(pedaco, (px0, py0))
+    return base
+
+
+def limites_editor(pw, ph, FW, FH, zoom):
+    """Quanto a imagem pode andar (em frações da moldura) sem deixar buraco."""
+    cover = max(FW / pw, FH / ph)
+    return abs(pw * cover * zoom / FW - 1) / 2, abs(ph * cover * zoom / FH - 1) / 2
+
+
+def sombra_editor(CW, CH, FW, FH, redondo):
+    """Camada que escurece o que fica fora da moldura (borda suave no círculo)."""
+    from PIL import Image, ImageDraw
+    k = 4
+    fx0, fy0 = (CW - FW) // 2, (CH - FH) // 2
+    m = Image.new("L", (CW * k, CH * k), 160)
+    dr = ImageDraw.Draw(m)
+    caixa = (fx0 * k, fy0 * k, (fx0 + FW) * k - 1, (fy0 + FH) * k - 1)
+    (dr.ellipse if redondo else dr.rectangle)(caixa, fill=0)
+    sombra = Image.new("RGBA", (CW, CH), (0, 0, 0, 255))
+    sombra.putalpha(m.resize((CW, CH), Image.LANCZOS))
+    return sombra
+
+
+def vista_editor(proxy, CW, CH, FW, FH, zoom, dx, dy, fundo, sombra, rapido=False):
+    """Desenha o que aparece no editor: imagem com zoom/posição, moldura e o resto escurecido."""
+    from PIL import Image
+    cover = max(FW / proxy.width, FH / proxy.height)
+    s = cover * zoom
+    iw, ih = proxy.width * s, proxy.height * s
+    left = CW / 2 + dx * FW - iw / 2
+    top = CH / 2 + dy * FH - ih / 2
+    vista = Image.new("RGBA", (CW, CH), (5, 8, 15, 255))
+    if zoom < 0.999:
+        vista.paste(fundo, ((CW - FW) // 2, (CH - FH) // 2))
+    x0, y0 = max(0, int(left)), max(0, int(top))
+    x1, y1 = min(CW, int(left + iw + 1)), min(CH, int(top + ih + 1))
+    if x1 > x0 and y1 > y0:
+        box = ((x0 - left) / s, (y0 - top) / s, (x1 - left) / s, (y1 - top) / s)
+        box = (max(0, box[0]), max(0, box[1]), min(proxy.width, box[2]), min(proxy.height, box[3]))
+        filtro = Image.BILINEAR if rapido else Image.LANCZOS
+        vista.alpha_composite(proxy.resize((x1 - x0, y1 - y0), filtro, box=box), (x0, y0))
+    vista.alpha_composite(sombra)
+    return vista
+
+
+def _salvar_estatica(im, base, log):
+    """PNG sem perda; se passar do limite do Discord, cai para JPEG/WebP de alta qualidade."""
+    limite = DISCORD_LIMITE_MB * 1024 * 1024
+    transparente = im.getextrema()[3][0] < 255
+    if not transparente:
+        im = im.convert("RGB")
+    png = base.with_suffix(".png")
+    im.save(png, optimize=True)
+    if png.stat().st_size <= limite:
+        return png
+    png.unlink()
+    for q in (97, 95, 92, 90, 85):
+        out = base.with_suffix(".webp" if transparente else ".jpg")
+        if transparente:
+            im.save(out, quality=q, method=6)
+        else:
+            im.save(out, quality=q, subsampling=0, optimize=True)
+        if out.stat().st_size <= limite:
+            log(f"Em PNG passaria de {DISCORD_LIMITE_MB} MB; salvei em {out.suffix[1:].upper()} qualidade {q}.")
+            return out
+        out.unlink()
+    raise RuntimeError("Não consegui deixar a imagem abaixo do limite do Discord.")
+
+
+def _salvar_gif(quadros, duracoes, base, log):
+    """GIF animado (precisa de Nitro). Diminui se passar do limite do Discord."""
+    limite = DISCORD_LIMITE_MB * 1024 * 1024
+    out = base.with_suffix(".gif")
+    escala = 1.0
+    while True:
+        fs = quadros if escala == 1.0 else [
+            _redim(f, (round(f.width * escala), round(f.height * escala))) for f in quadros]
+        fs[0].save(out, save_all=True, append_images=fs[1:], duration=duracoes, loop=0, disposal=2)
+        if out.stat().st_size <= limite or escala < 0.3:
+            break
+        escala *= 0.8
+        log(f"GIF passou de {DISCORD_LIMITE_MB} MB, tentando em {round(quadros[0].width * escala)}px...")
+    return out
+
+
+def salvar_discord(arquivo, quadros, duracoes, tipo, zoom, dx, dy, log):
+    sufixo, w, h, _ = DISCORD_TIPOS[tipo]
+    if duracoes and sufixo == "avatar":
+        w = h = 512  # GIF fica pesado rápido; 512px já é nítido em qualquer lugar do Discord
+    arquivo = Path(arquivo)
+    base = arquivo.with_name(f"{arquivo.stem}_discord_{sufixo}")
+    usado = min(quadros[0].width, quadros[0].height) / zoom
+    log(f"Original {quadros[0].width}x{quadros[0].height}, zoom {zoom * 100:.0f}%. Gerando {w}x{h}...")
+    if usado < min(w, h) * 0.75:
+        log("Aviso: o pedaço escolhido tem menos pixels que a saída; vai ficar um pouco suave. "
+            "Use menos zoom ou uma imagem maior.")
+    if duracoes:
+        log(f"Animação com {len(quadros)} quadros...")
+        out = _salvar_gif([compor_discord(q, w, h, zoom, dx, dy) for q in quadros], duracoes, base, log)
+    else:
+        out = _salvar_estatica(compor_discord(quadros[0], w, h, zoom, dx, dy), base, log)
+    log(f"  {out.name}  ({out.stat().st_size / 1024 / 1024:.2f} MB)")
+    log(f"Pronto! Salvo em: {out.parent}")
+    log("No Discord: envie esse arquivo e clique em Aplicar SEM mexer no zoom de lá.")
+    return out
+
+
+# --------------------------------------------------------------------------- #
 #  Interface
 # --------------------------------------------------------------------------- #
 def run_gui():
@@ -909,6 +1102,171 @@ def run_gui():
     b_open = ttk.Button(b4row, text="Abrir no Shazam", state="disabled",
                         command=lambda: m_url["v"] and webbrowser.open(m_url["v"]))
     b_open.pack(side="left", padx=(10, 0))
+
+    # ---- aba 5: Discord ----
+    t5 = ttk.Frame(nb, padding=16)
+    nb.add(t5, text="  Discord  ")
+    ttk.Label(t5, text="Imagem (PNG, JPG, WebP ou GIF animado)").pack(anchor="w")
+    d_file = tk.StringVar()
+    drow = ttk.Frame(t5)
+    drow.pack(fill="x", pady=(4, 12))
+    ttk.Entry(drow, textvariable=d_file).pack(side="left", fill="x", expand=True)
+    ttk.Button(drow, text="Escolher...", command=lambda: d_file.set(
+        filedialog.askopenfilename(filetypes=[("Imagens", "*.png *.jpg *.jpeg *.webp *.gif *.bmp *.tif *.tiff"),
+                                              ("Todos", "*.*")]) or d_file.get())).pack(side="left", padx=(8, 0))
+    dtrow = ttk.Frame(t5)
+    dtrow.pack(fill="x", pady=(0, 14))
+    ttk.Label(dtrow, text="Usar como:", style="Muted.TLabel").pack(side="left")
+    d_tipo = tk.StringVar(value=next(iter(DISCORD_TIPOS)))
+    ttk.Combobox(dtrow, textvariable=d_tipo, state="readonly", width=28,
+                 values=list(DISCORD_TIPOS)).pack(side="left", padx=8)
+
+    def abrir_editor(arquivo, tipo, quadros, duracoes):
+        _, out_w, out_h, redondo = DISCORD_TIPOS[tipo]
+        orig = quadros[0]
+        CW = 560
+        if redondo:
+            FW = FH = 380
+        else:
+            FW = 500
+            FH = round(FW * out_h / out_w)
+        CH = FH + 90
+        fx0, fy0 = (CW - FW) // 2, (CH - FH) // 2
+
+        proxy = orig.copy()
+        proxy.thumbnail((2000, 2000), Image.LANCZOS)
+        cover = max(FW / proxy.width, FH / proxy.height)
+        z_min = min(1.0, min(FW / proxy.width, FH / proxy.height) / cover)
+        fundo_moldura = _fundo_desfocado(proxy, FW, FH)
+
+        sombra = sombra_editor(CW, CH, FW, FH, redondo)
+
+        win = tk.Toplevel(root)
+        win.title(f"Editar imagem - {tipo}")
+        win.configure(bg=BG)
+        win.resizable(False, False)
+        win.transient(root)
+        ttk.Label(win, text="Editar imagem", font=("Segoe UI", 14, "bold")).pack(anchor="w", padx=16, pady=(14, 0))
+        ttk.Label(win, text="Arraste para escolher o recorte. Use a barra ou a rodinha do mouse para aumentar/diminuir.",
+                  style="Muted.TLabel").pack(anchor="w", padx=16, pady=(0, 8))
+        cv = tk.Canvas(win, width=CW, height=CH, bg="#05080f", highlightthickness=0, cursor="fleur")
+        cv.pack(padx=16)
+        img_id = cv.create_image(0, 0, anchor="nw")
+        if redondo:
+            cv.create_oval(fx0, fy0, fx0 + FW, fy0 + FH, outline="#ffffff", width=2)
+        else:
+            cv.create_rectangle(fx0, fy0, fx0 + FW, fy0 + FH, outline="#ffffff", width=2)
+
+        est = {"zoom": 1.0, "dx": 0.0, "dy": 0.0, "foto": None, "job": None, "arraste": None}
+
+        def limitar():
+            est["zoom"] = max(z_min, min(ZOOM_MAX, est["zoom"]))
+            lx, ly = limites_editor(proxy.width, proxy.height, FW, FH, est["zoom"])
+            est["dx"] = max(-lx, min(lx, est["dx"]))
+            est["dy"] = max(-ly, min(ly, est["dy"]))
+
+        def desenhar(rapido=False):
+            limitar()
+            z = est["zoom"]
+            vista = vista_editor(proxy, CW, CH, FW, FH, z, est["dx"], est["dy"], fundo_moldura, sombra, rapido)
+            est["foto"] = ImageTk.PhotoImage(vista)
+            cv.itemconfigure(img_id, image=est["foto"])
+            usado = min(orig.width, orig.height) / max(z, 1.0)
+            z_txt.set(f"{z * 100:.0f}%")
+            info.set(f"Saída {out_w}x{out_h} px  •  original {orig.width}x{orig.height}"
+                     + ("" if z >= 0.999 else "  •  a sobra vira fundo desfocado")
+                     + ("  •  zoom alto: pode ficar suave" if usado < min(out_w, out_h) * 0.75 else ""))
+            if abs(z_var.get() - z) > 1e-6:
+                z_var.set(z)
+
+        def caprichado():
+            # depois de mexer, redesenha com o filtro de alta qualidade
+            if est["job"]:
+                win.after_cancel(est["job"])
+            est["job"] = win.after(160, desenhar)
+
+        def ini_arraste(e):
+            est["arraste"] = (e.x, e.y, est["dx"], est["dy"])
+
+        def arrastar(e):
+            if not est["arraste"]:
+                return
+            x, y, dx, dy = est["arraste"]
+            est["dx"], est["dy"] = dx + (e.x - x) / FW, dy + (e.y - y) / FH
+            desenhar(rapido=True)
+
+        def fim_arraste(_e):
+            est["arraste"] = None
+            desenhar()
+
+        def mudar_zoom(novo):
+            est["zoom"] = novo
+            desenhar(rapido=True)
+            caprichado()
+
+        def rodinha(e):
+            passos = (e.delta / 120) if e.delta else (1 if getattr(e, "num", 0) == 4 else -1)
+            mudar_zoom(est["zoom"] * (1.08 ** passos))
+
+        cv.bind("<ButtonPress-1>", ini_arraste)
+        cv.bind("<B1-Motion>", arrastar)
+        cv.bind("<ButtonRelease-1>", fim_arraste)
+        cv.bind("<MouseWheel>", rodinha)
+        cv.bind("<Button-4>", rodinha)
+        cv.bind("<Button-5>", rodinha)
+
+        zr = ttk.Frame(win)
+        zr.pack(fill="x", padx=16, pady=(10, 0))
+        ttk.Button(zr, text="−", width=3, command=lambda: mudar_zoom(est["zoom"] / 1.15)).pack(side="left")
+        z_var = tk.DoubleVar(value=1.0)
+        ttk.Scale(zr, from_=z_min, to=ZOOM_MAX, variable=z_var, length=330,
+                  command=lambda v: abs(float(v) - est["zoom"]) > 1e-4 and mudar_zoom(float(v))
+                  ).pack(side="left", padx=8)
+        ttk.Button(zr, text="+", width=3, command=lambda: mudar_zoom(est["zoom"] * 1.15)).pack(side="left")
+        z_txt = tk.StringVar()
+        ttk.Label(zr, textvariable=z_txt, width=6).pack(side="left", padx=(10, 0))
+        ttk.Button(zr, text="Redefinir", command=lambda: (est.update(zoom=1.0, dx=0.0, dy=0.0), desenhar())
+                   ).pack(side="right")
+        info = tk.StringVar()
+        ttk.Label(win, textvariable=info, style="Muted.TLabel").pack(anchor="w", padx=16, pady=(6, 0))
+
+        br = ttk.Frame(win)
+        br.pack(fill="x", padx=16, pady=(12, 14))
+
+        def aplicar():
+            z, dx, dy = est["zoom"], est["dx"], est["dy"]
+            win.destroy()
+            worker(salvar_discord, arquivo, quadros, duracoes, tipo, z, dx, dy, log)
+
+        ttk.Button(br, text="Aplicar e salvar", style="Accent.TButton", command=aplicar).pack(side="right")
+        ttk.Button(br, text="Cancelar", command=win.destroy).pack(side="right", padx=(0, 8))
+        desenhar()
+        try:
+            win.wait_visibility()
+            win.grab_set()  # trava a janela principal enquanto edita, como um popup
+        except tk.TclError:
+            pass
+
+    def go5():
+        f = d_file.get().strip()
+        if not f or not Path(f).exists():
+            return messagebox.showwarning(APP_NAME, "Escolha uma imagem válida.")
+        tipo = d_tipo.get()
+
+        def job():
+            log(f"Abrindo {Path(f).name}...")
+            quadros, duracoes = abrir_imagem_discord(f)
+            root.after(0, lambda: abrir_editor(f, tipo, quadros, duracoes))
+        worker(job)
+
+    b5 = ttk.Button(t5, text="Abrir editor", style="Accent.TButton", command=go5)
+    b5.pack(anchor="w")
+    buttons.append(b5)
+    ttk.Label(t5, text="O editor funciona como o do Discord: arraste para escolher o recorte e use a barra ou "
+                       "a rodinha do mouse para aumentar/diminuir. O arquivo é salvo ao lado do original, já no "
+                       "tamanho exato, em PNG sem perda. No Discord, envie esse arquivo e clique em Aplicar sem "
+                       "mexer no zoom de lá — assim a qualidade não cai.",
+              style="Muted.TLabel", wraplength=680).pack(anchor="w", pady=(12, 0))
 
     log("Bem-vindo ao Dex's Utilities. Escolha uma aba para começar.")
 
